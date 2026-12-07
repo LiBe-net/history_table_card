@@ -14,13 +14,13 @@
  *  ENTITIES-MODUS (v1-kompatibel):
  *    entity: sensor.xxx   ODER   entities: [...]
  *
- * @version 1.3
+ * @version 1.4
  * @license MIT
  */
 
 // ─── Konstanten ───────────────────────────────────────────────────────────────
 
-const CARD_VERSION = '1.3';
+const CARD_VERSION = '1.4';
 const CARD_NAME    = 'History Table Card';
 const CARD_TAG     = 'history-table-card';
 
@@ -969,6 +969,13 @@ function _escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/** Gegenstück zu escapeHtml (plus &nbsp;) – für Zahlen/Text aus gespeichertem Zellen-HTML. */
+function decodeHtmlEntities(str) {
+  return String(str ?? '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+    .replace(/&#0*39;/g, "'").replace(/&nbsp;/g, '\u00a0').replace(/&amp;/g, '&');
+}
+
 function _normalizeTemplateVarName(name) {
   const raw = String(name || '').trim();
   if (!raw) return '';
@@ -1088,12 +1095,107 @@ function _solidColorFromBg(rgba) {
 }
 
 /**
+ * Zahlenformat wie im HA-Frontend (Profil → Zahlenformat, hass.locale.number_format):
+ * Locale, Tausender-Gruppierung und die beiden Trennzeichen. Gleiche Zuordnung wie formatNumber
+ * in HA („Keine“ = en-US ohne Gruppierung).
+ */
+const _numberFormatCache = new Map();
+function _makeNumberFormat(locale, grouping) {
+  let parts;
+  try { parts = new Intl.NumberFormat(locale).formatToParts(12345.6); }
+  catch (_) { locale = 'de-DE'; parts = new Intl.NumberFormat(locale).formatToParts(12345.6); }
+  return {
+    locale,
+    grouping,
+    decimal: parts.find(p => p.type === 'decimal')?.value || '.',
+    group:   grouping ? (parts.find(p => p.type === 'group')?.value || null) : null,
+  };
+}
+function numberFormatOf(hass) {
+  const lang = String(hass?.locale?.language || hass?.language || 'de-DE').replace('_', '-');
+  const fmt  = hass?.locale?.number_format || 'language';
+  const key  = `${fmt}|${lang}`;
+  let nf = _numberFormatCache.get(key);
+  if (nf) return nf;
+  switch (fmt) {
+    case 'comma_decimal': nf = _makeNumberFormat(['en-US', 'en'], true); break;
+    case 'decimal_comma': nf = _makeNumberFormat(['de', 'es', 'it'], true); break;
+    case 'space_comma':   nf = _makeNumberFormat(['fr', 'sv', 'cs'], true); break;
+    case 'quote_decimal': nf = _makeNumberFormat(['de-CH'], true); break;
+    case 'system':        nf = _makeNumberFormat(undefined, true); break;
+    case 'none':          nf = _makeNumberFormat('en-US', false); break;
+    default:              nf = _makeNumberFormat(lang, true);
+  }
+  _numberFormatCache.set(key, nf);
+  return nf;
+}
+
+/** Zahlenformat aus numberFormatOf; ein reiner Locale-String gilt als Format ohne Gruppierung. */
+function _toNumberFormat(nf) {
+  if (nf && typeof nf === 'object' && !Array.isArray(nf) && 'grouping' in nf) return nf;
+  const key = `locale|${Array.isArray(nf) ? nf.join(',') : (nf || 'de-DE')}`;
+  let f = _numberFormatCache.get(key);
+  if (!f) { f = _makeNumberFormat(nf || 'de-DE', false); _numberFormatCache.set(key, f); }
+  return f;
+}
+
+/** Regex-Teil für das Tausender-Trennzeichen (Leerzeichen-Varianten gleichwertig) oder null. */
+function _groupPattern(nf) {
+  const g = _toNumberFormat(nf).group;
+  if (!g) return null;
+  if (/\s/.test(g)) return '[\\u00a0\\u202f]';
+  if (g === "'" || g === '\u2019') return "['\u2019]";   // de-CH: je nach Browser ' oder ’
+  return _escapeRegExp(g);
+}
+
+/** Entfernt Tausender-Trennzeichen zwischen Ziffern („10.622,67“ → „10622,67“ bei Deutsch). */
+function stripGroupSeparators(text, nf) {
+  const f = _toNumberFormat(nf);
+  if (!f.group) return String(text);
+  if (!f._reGroup) f._reGroup = new RegExp(`(\\d)${_groupPattern(f)}(?=\\d{3}(?!\\d))`, 'g');
+  return String(text).replace(f._reGroup, '$1');
+}
+
+/**
+ * Bereitet formatierten Text für parseFloat vor: Tausender-Trennzeichen weg, Dezimalzeichen → '.'.
+ * „17,1“ wird wie bisher auch bei einem Zahlenformat mit Dezimalpunkt als 17.1 gelesen.
+ */
+function normalizeNumberText(text, nf) {
+  const f = _toNumberFormat(nf);
+  let t = stripGroupSeparators(text, f);
+  if (f.decimal !== '.') {
+    if (!f._reDecimal) f._reDecimal = new RegExp(`(\\d)${_escapeRegExp(f.decimal)}(\\d)`, 'g');
+    t = t.replace(f._reDecimal, '$1.$2');
+  }
+  return t.replace(/(\d),(\d)/g, '$1.$2');
+}
+
+/** Erste Zahl in formatiertem Text, inkl. Tausender-Trennzeichen; Gruppe 1 = Nachkommastellen. */
+function numberTokenRegExp(nf) {
+  const f = _toNumberFormat(nf);
+  if (!f._reToken) {
+    const g = _groupPattern(f);
+    const grouped = g ? `\\d{1,3}(?:${g}\\d{3})+(?!\\d)|` : '';
+    f._reToken = new RegExp(`-?(?:${grouped}\\d+)(?:[${_escapeRegExp(f.decimal)}.,](\\d+))?`);
+  }
+  return f._reToken;
+}
+
+/** Eingabe wie „10.000“ oder „12,5“ als Zahl lesen, sonst null (z. B. Text für „enthält“). */
+function parseNumberInput(text, nf) {
+  const t = String(text ?? '').trim();
+  const m = t.match(numberTokenRegExp(nf));
+  if (!m || m[0] !== t) return null;
+  const n = parseFloat(normalizeNumberText(t, nf));
+  return isFinite(n) ? n : null;
+}
+
+/**
  * Lokalisiert Dezimalpunkte in einem Template-Ergebnis-String.
  * HA Jinja2 liefert Zahlen immer mit '.' – für de-DE etc. auf ',' umwandeln.
  */
-function localizeDecimal(str, locale) {
-  const decSep = new Intl.NumberFormat(locale).formatToParts(1.1)
-    .find(p => p.type === 'decimal')?.value || '.';
+function localizeDecimal(str, nf) {
+  const decSep = _toNumberFormat(nf).decimal;
   if (decSep === '.') return str;
   // Nur echte Dezimalstellen umwandeln (digit.digit), keine Versionsnummern o.ä. überschreiben
   return str.replace(/(\d)\.(\d)/g, `$1${decSep}$2`);
@@ -1104,10 +1206,9 @@ function localizeDecimal(str, locale) {
  * Wird für clientseitig gerenderte Format-Templates verwendet, bei denen tryLocalTemplate
  * die Dezimalstellen bereits angewendet hat.
  */
-function appendUnitIfNumeric(s, unit, locale) {
+function appendUnitIfNumeric(s, unit, nf) {
   if (!s || !unit) return s;
-  const decSep = new Intl.NumberFormat(locale).formatToParts(1.1)
-    .find(p => p.type === 'decimal')?.value || '.';
+  const decSep = _toNumberFormat(nf).decimal;
   const esc = decSep === '.' ? '\\.' : decSep;
   if (new RegExp(`^-?\\d+(?:${esc}\\d+)?$`).test(s.trim())) {
     return s.trim() + '\u202f' + unit;
@@ -1120,11 +1221,10 @@ function appendUnitIfNumeric(s, unit, locale) {
  * und hängt bei Bedarf die Einheit an (nur wenn kein Text-Suffix vorhanden).
  * Wird für serverseitig gerenderte Templates verwendet.
  */
-function applyDecimalsAndUnit(s, decimals, unit, locale) {
+function applyDecimalsAndUnit(s, decimals, unit, nf) {
   if (!s) return s;
-  const loc = locale || 'de-DE';
-  const decSep = new Intl.NumberFormat(loc).formatToParts(1.1)
-    .find(p => p.type === 'decimal')?.value || '.';
+  const loc = _toNumberFormat(nf);
+  const decSep = loc.decimal;
   const esc = decSep === '.' ? '\\.' : decSep;
   const m = s.trim().match(new RegExp(`^(-?\\d+(?:${esc}\\d+)?)(.*)$`, 's'));
   if (!m) return s;
@@ -1184,23 +1284,30 @@ function formatDate(date, period, dateFormat, locale) {
 
 /**
 /**
- * Lokalisiert eine Zahl mit exakter Nachkommastellen-Anzahl.
- * useGrouping: false verhindert Tausendertrennzeichen in der Tabelle.
+ * Lokalisiert eine Zahl nach dem HA-Zahlenformat (numberFormatOf), inkl. Tausender-Trennzeichen.
+ * decimals = feste Nachkommastellen; sonst so viele, wie der Wert hat (natürliche Präzision).
  */
-function fmtNum(value, decimals, locale) {
-  const loc = locale || 'de-DE';
-  if (typeof decimals === 'number') {
-    return new Intl.NumberFormat(loc, {
-      minimumFractionDigits: decimals,
-      maximumFractionDigits: decimals,
-      useGrouping: false,
-    }).format(value);
+const _intlNumberCache = new Map();
+function fmtNum(value, decimals, nf) {
+  const f = _toNumberFormat(nf);
+  let digits = decimals;
+  if (typeof digits !== 'number') {
+    const s = String(value);
+    // Exponentialschreibweise o. Ä.: nur Dezimaltrennzeichen lokalisieren (wie bisher)
+    if (!/^-?\d+(\.\d+)?$/.test(s)) return f.decimal === '.' ? s : s.replace('.', f.decimal);
+    digits = Math.min((s.split('.')[1] || '').length, 20);
   }
-  // Natürliche Präzision: nur Dezimaltrennzeichen lokalisieren
-  const decSep = new Intl.NumberFormat(loc).formatToParts(1.1)
-    .find(p => p.type === 'decimal')?.value || '.';
-  const s = String(value);
-  return decSep === '.' ? s : s.replace('.', decSep);
+  const key = `${f.locale}|${f.grouping}|${digits}`;
+  let intl = _intlNumberCache.get(key);
+  if (!intl) {
+    intl = new Intl.NumberFormat(f.locale, {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+      useGrouping: f.grouping,
+    });
+    _intlNumberCache.set(key, intl);
+  }
+  return intl.format(value);
 }
 
 /**
@@ -1275,7 +1382,7 @@ function tryClientCalcNumeric(template, variables) {
  * Sicherheitshinweis: Ausdrücke stammen ausschließlich aus der Lovelace-Konfiguration
  * des eingeloggten HA-Administrators – keine Endnutzer-Eingaben.
  */
-function tryClientCalc(template, variables, locale, decimals) {
+function tryClientCalc(template, variables, nf, decimals) {
   if (!template) return null;
   const tpl = template.trim();
 
@@ -1345,7 +1452,7 @@ function tryClientCalc(template, variables, locale, decimals) {
     }
     if (typeof result !== 'number' || !isFinite(result)) return null;
     const finalDecimals = typeof decimals === 'number' ? decimals : (roundPrec !== null ? roundPrec : null);
-    return fmtNum(result, finalDecimals, locale) + (suffix ? '\u202f' + suffix : '');
+    return fmtNum(result, finalDecimals, nf) + (suffix ? '\u202f' + suffix : '');
   } catch (_) {
     return null; // Syntaxfehler im Ausdruck → Server
   }
@@ -1796,18 +1903,50 @@ class HistoryTableCard extends HTMLElement {
   }
 
   /**
-   * Setzt start/end auf der Energy-Collection.
-   * localStorage-Persistenz erfolgt separat über direkte localStorage.setItem()-Aufrufe
-   * (kein coll.setPeriod – dessen API-Signatur erwartet ein HA-internes Period-Objekt,
-   * nicht { start, end }).
+   * Setzt den Zeitraum auf der Energy-Collection – über setPeriod(start, end) wie der Energy-Datepicker.
+   * Nur start/end zuzuweisen reicht nicht: HA merkt sich intern, dass „heute“ aktiv ist, und stellt
+   * die Collection dann beim nächsten subscribe() einer beliebigen Karte (und nachts) auf heute zurück.
+   * localStorage-Persistenz erfolgt separat über direkte localStorage.setItem()-Aufrufe.
    */
   _applyPeriodToCollection(coll, start, end) {
     this._pendingNavRange = { start, end };
     this._lastAppliedNavRange = { start, end };
     this._lastAppliedNavUntil = Date.now() + 5000;
-    coll.start = start;
-    coll.end   = end;
+    if (typeof coll.setPeriod === 'function') {
+      coll.setPeriod(start, end);
+    } else {
+      coll.start = start;
+      coll.end   = end;
+    }
     coll.refresh();
+    this._syncEnergyPickers(coll, start, end);
+  }
+
+  /**
+   * Zieht die Anzeige der Energy-Datepicker dieser Collection sofort nach.
+   * Von sich aus übernimmt der Datepicker eine fremde Änderung erst, wenn HA die Energiedaten des gesamten
+   * Zeitraums geladen hat – bei vielen Jahren lange nach der Tabelle. Bei einer Auswahl im Datepicker selbst
+   * setzt HA dieselben Felder sofort. Es sind interne HA-Felder: fehlen sie, bleibt es beim verzögerten Nachziehen.
+   */
+  _syncEnergyPickers(coll, start, end) {
+    try {
+      const queue = [document];
+      while (queue.length) {
+        for (const el of queue.shift().querySelectorAll('*')) {
+          if (el.shadowRoot) queue.push(el.shadowRoot);
+          if (el.localName !== 'hui-energy-period-selector') continue;
+          // Ohne _startDate hat der Datepicker noch keine Daten und rendert nichts
+          if (!el._startDate) continue;
+          const pickerColl = el._energyCollection?.collection;
+          if (pickerColl ? pickerColl !== coll : (el.collectionKey || '') !== (this._config.collection_key || '')) continue;
+          el._startDate = start;
+          el._endDate   = end;
+          el._scheduleLoadingIndicator?.();
+        }
+      }
+    } catch (err) {
+      console.debug('[HistoryTableCard] Datepicker-Anzeige nicht aktualisiert:', err);
+    }
   }
 
   /** Returns true when the card should follow an energy date picker. */
@@ -2391,6 +2530,7 @@ class HistoryTableCard extends HTMLElement {
     const columns         = this._config.columns;
     const period          = this._effectivePeriod || this._config.period || 'day';
     const locale          = this._hass?.language?.replace('_', '-') || 'de-DE';
+    const nf = this._numFmt();   // Zahlenformat aus dem HA-Profil
     const defaultStatType = this._config.stat_type || 'mean';
 
     // Einheitliche Zeitachse aus allen Entities
@@ -2693,7 +2833,7 @@ class HistoryTableCard extends HTMLElement {
           }
 
           rows[ri].cells[ci] = escapeHtml(
-            `${fmtNum(value, decimals, locale)}${unit ? '\u202f' + unit : ''}`
+            `${fmtNum(value, decimals, nf)}${unit ? '\u202f' + unit : ''}`
           );
         }
 
@@ -2735,7 +2875,7 @@ class HistoryTableCard extends HTMLElement {
           }
 
           // 1) Clientseitige Auswertung versuchen (kein WS-Call nötig)
-          const clientResult = tryClientCalc(template, variables, locale, decimals);
+          const clientResult = tryClientCalc(template, variables, nf, decimals);
           if (clientResult !== null) {
             rows[ri].cells[ci] = wrapMultilineCellContent(escapeHtml(clientResult + (colUnit ? `\u202f${colUnit}` : '')));
             // Alias-Wert für nachfolgende Calc-Spalten akkumulieren
@@ -2792,7 +2932,7 @@ class HistoryTableCard extends HTMLElement {
             rows[ri].cells[ci] = '<span class="unavailable">–</span>';
             continue;
           }
-          rows[ri].cells[ci] = escapeHtml(`${fmtNum(sum, decimals, locale)}${unit ? '\u202f' + unit : ''}`);
+          rows[ri].cells[ci] = escapeHtml(`${fmtNum(sum, decimals, nf)}${unit ? '\u202f' + unit : ''}`);
           // Alias: auch in calcAliasVals, damit nachfolgende calc-Spalten den Wert lesen können
           if (col.variable) calcAliasVals[ri][col.variable] = sum;
         }
@@ -2806,8 +2946,8 @@ class HistoryTableCard extends HTMLElement {
         const { rowIdx, colIdx, postUnit, postDecimals } = renderJobs[i];
         const outcome = results[i];
         if (outcome.status === 'fulfilled') {
-          const localised = localizeDecimal(outcome.value, locale);
-          const final = applyDecimalsAndUnit(localised, postDecimals, postUnit, locale);
+          const localised = localizeDecimal(outcome.value, nf);
+          const final = applyDecimalsAndUnit(localised, postDecimals, postUnit, nf);
             rows[rowIdx].cells[colIdx] = wrapMultilineCellContent(escapeHtml(final));
         } else {
           console.warn('[HistoryTableCard] render_template Fehler:', outcome.reason);
@@ -2909,7 +3049,7 @@ class HistoryTableCard extends HTMLElement {
           if (cmpRaw === null || cmpRaw === undefined) continue;
           const cmpVal = cmpRaw * factor;
           rows[ri].compareCells[ci] = escapeHtml(
-            `${fmtNum(cmpVal, decimals, locale)}${unit ? '\u202f' + unit : ''}`
+            `${fmtNum(cmpVal, decimals, nf)}${unit ? '\u202f' + unit : ''}`
           );
         }
       }
@@ -2938,7 +3078,7 @@ class HistoryTableCard extends HTMLElement {
             }
           }
           if (!eids.length || !anyData) continue;
-          rows[ri].compareCells[ci] = escapeHtml(`${fmtNum(sum, decimals, locale)}${unit ? '\u202f' + unit : ''}`);
+          rows[ri].compareCells[ci] = escapeHtml(`${fmtNum(sum, decimals, nf)}${unit ? '\u202f' + unit : ''}`);
         }
       }
 
@@ -2971,7 +3111,7 @@ class HistoryTableCard extends HTMLElement {
             variables[`${variable}_state`] = this._hass?.states?.[vId] || null;
           }
 
-          const clientResult = tryClientCalc(template, variables, locale, decimals);
+          const clientResult = tryClientCalc(template, variables, nf, decimals);
           if (clientResult !== null) {
             rows[ri].compareCells[ci] = escapeHtml(clientResult + (colUnit ? `\u202f${colUnit}` : ''));
             if (col.variable) {
@@ -3005,8 +3145,8 @@ class HistoryTableCard extends HTMLElement {
           const { rowIdx, colIdx, postUnit, postDecimals } = compareRenderJobs[i];
           const outcome = cmpResults[i];
           if (outcome.status === 'fulfilled') {
-            const localised = localizeDecimal(outcome.value, locale);
-            const final = applyDecimalsAndUnit(localised, postDecimals, postUnit, locale);
+            const localised = localizeDecimal(outcome.value, nf);
+            const final = applyDecimalsAndUnit(localised, postDecimals, postUnit, nf);
             rows[rowIdx].compareCells[colIdx] = wrapMultilineCellContent(escapeHtml(final));
           }
           // rejected → null bleibt, kein Vergleichswert angezeigt
@@ -3523,10 +3663,16 @@ class HistoryTableCard extends HTMLElement {
 
   // ── Sort / Filter ─────────────────────────────────────────────────────────
 
+  /** Zahlenformat aus dem HA-Profil (Einstellung „Zahlenformat“). */
+  _numFmt() {
+    return numberFormatOf(this._hass);
+  }
+
   _cellSortValue(cellHtml) {
-    const text = (cellHtml || '').replace(/<[^>]*>/g, '').trim();
-    // Normalize comma decimal separator (e.g. "17,1 kWh" → "17.1 kWh") before stripping units
-    const normalized = text.replace(/(\d),(\d)/g, '$1.$2');
+    const text = decodeHtmlEntities((cellHtml || '').replace(/<[^>]*>/g, '')).trim();
+    // Tausender-Trennzeichen entfernen und Dezimalzeichen vereinheitlichen
+    // („10.622,67 kWh“ → „10622.67 kWh“), danach Einheit usw. abschneiden
+    const normalized = normalizeNumberText(text, this._numFmt());
     const num = parseFloat(normalized.replace(/[^\d.\-]/g, ''));
     return isNaN(num) ? text.toLowerCase() : num;
   }
@@ -3648,14 +3794,14 @@ class HistoryTableCard extends HTMLElement {
       const col = columns[idx] || {};
       return col.type === COL_DATE || (!col.type && !col.entity && !col.template && !col.calc);
     };
-    const textOf = html => String(html ?? '').replace(/<[^>]*>/g, '').trim().toLowerCase();
+    const textOf = html => decodeHtmlEntities(String(html ?? '').replace(/<[^>]*>/g, '')).trim().toLowerCase();
     const ci   = Number(rule.column);
     const cell = row.cells[ci] ?? '';
     const useCol = rule.value_column !== undefined && rule.value_column !== null && rule.value_column !== '';
     const vi   = useCol ? Number(rule.value_column) : null;
     const ref  = useCol ? (rule.value_ref || 'row') : null;
-    let want;
-    if (!useCol)              want = String(rule.value);
+    let want, wantRaw = null;   // wantRaw: Vergleichswert, der schon eine Zahl ist
+    if (!useCol)              { want = String(rule.value); if (typeof rule.value === 'number') wantRaw = rule.value; }
     else if (ref === 'row')   want = row.cells[vi] ?? '';
     else if (ref === 'first' || ref === 'latest' || ref === 'last_complete') want = ctx?.ref(ref)?.cells[vi] ?? '';
     else {
@@ -3663,12 +3809,18 @@ class HistoryTableCard extends HTMLElement {
       const agg = ctx && !isDateCol(vi) ? ctx.agg(vi, ref) : null;
       if (agg === null) return false;
       want = String(agg);
+      wantRaw = agg;
     }
     const cellText = textOf(cell);
     const wantText = textOf(want);
     const cellNum  = isDateCol(ci) ? null : this._cellSortValue(cell);
-    const wantNum  = useCol && isDateCol(vi) ? null : this._cellSortValue(String(want));
+    const wantNum  = wantRaw !== null ? wantRaw
+      : (useCol && isDateCol(vi) ? null : this._cellSortValue(String(want)));
     const numeric  = typeof cellNum === 'number' && typeof wantNum === 'number';
+    // „enthält“: auch ohne Tausender-Trennzeichen treffen („10622“ findet „10.622,67 kWh“)
+    const nf = this._numFmt();
+    const containsText = () => cellText.includes(wantText)
+      || stripGroupSeparators(cellText, nf).includes(stripGroupSeparators(wantText, nf));
     switch (rule.op || '=') {
       case '=':        return numeric ? cellNum === wantNum : cellText === wantText;
       case '!=':       return numeric ? cellNum !== wantNum : cellText !== wantText;
@@ -3676,8 +3828,8 @@ class HistoryTableCard extends HTMLElement {
       case '>=':       return numeric && cellNum >= wantNum;
       case '<':        return numeric && cellNum <  wantNum;
       case '<=':       return numeric && cellNum <= wantNum;
-      case 'contains':     return cellText.includes(wantText);
-      case 'not_contains': return !cellText.includes(wantText);
+      case 'contains':     return containsText();
+      case 'not_contains': return !containsText();
       default:             return true;
     }
   }
@@ -3753,11 +3905,11 @@ class HistoryTableCard extends HTMLElement {
       : type === 'max' ? Math.max(...nums)
       : type === 'min' ? Math.min(...nums)
       : total / nums.length;
-    const decode = t => t.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+    const decode = decodeHtmlEntities;
     const tpl = cells.map(c => decode(String(c ?? '').replace(/<[^>]*>/g, '').trim())).find(t => /\d/.test(t)) || '';
-    const m = tpl.match(/-?\d+(?:[.,](\d+))?/);
-    const locale = this._hass?.language?.replace('_', '-') || 'de-DE';
-    const num = fmtNum(value, m && m[1] ? m[1].length : 0, locale);
+    const nf = this._numFmt();
+    const m = tpl.match(numberTokenRegExp(nf));
+    const num = fmtNum(value, m && m[1] ? m[1].length : 0, nf);
     return escapeHtml(m ? tpl.replace(m[0], num) : num);
   }
 
@@ -4780,6 +4932,7 @@ ${(() => {
     const config   = this._config;
     const period   = this._effectivePeriod || config.period || 'day';
     const locale   = this._hass?.language?.replace('_', '-') || 'de-DE';
+    const nf = this._numFmt();   // Zahlenformat aus dem HA-Profil
     const dateFmt  = config.date_format || 'short';
     const showTime = ['hour', '5minute'].includes(period);
     const fmtDate  = new Intl.DateTimeFormat(locale, {
@@ -4827,7 +4980,7 @@ ${(() => {
       const vals = timeline.map(([iso]) => {
         const raw = c.lookup.get(iso);
         if (raw === null || raw === undefined) return '\u2013';
-        return escapeHtml(`${fmtNum(raw * c.factor, c.decimals, locale)}${c.unit ? '\u202f' + c.unit : ''}`);
+        return escapeHtml(`${fmtNum(raw * c.factor, c.decimals, nf)}${c.unit ? '\u202f' + c.unit : ''}`);
       });
       return { c, vals };
     });
@@ -4959,6 +5112,7 @@ ${(() => {
     const hourDrillable = hasNav && (this._config.aggregation?.hour === '5minute');
     const dateClickable = hasNav && this._config.show_date_links !== false && (['hour', 'day', 'week', 'month', 'year'].includes(period));
     const locale  = this._hass?.language?.replace('_', '-') || 'de-DE';
+    const nf = this._numFmt();   // Zahlenformat aus dem HA-Profil
     const dateFmt = config.date_format || 'short';
     const showTime = ['hour', '5minute'].includes(period);
     const fmtDate  = new Intl.DateTimeFormat(locale, {
@@ -5029,7 +5183,7 @@ ${(() => {
             const raw = c.lookup.get(iso);
             if (raw === null || raw === undefined) return '–';
             const value = raw * c.factor;
-            return escapeHtml(`${fmtNum(value, c.decimals, locale)}${c.unit ? '\u202f' + c.unit : ''}`);
+            return escapeHtml(`${fmtNum(value, c.decimals, nf)}${c.unit ? '\u202f' + c.unit : ''}`);
           }),
         ],
       };
@@ -5052,8 +5206,8 @@ ${(() => {
     }
 
     // Header-Zeile mit Sortier-Indikatoren
-    const colDefs = [{ label: 'Datum', isDate: true, color: null, background_color: null, entity: null }, ...cols.map(c => ({ label: c.name, isDate: false, color: c.color, background_color: c.background_color, entity: c.entity }))];
-    const headers = colDefs.map(({ label, isDate, color, background_color, entity }, ci) => {
+    const colDefs = [{ label: 'Datum', isDate: true, color: null, background_color: null, entity: null, col: null }, ...cols.map(c => ({ label: c.name, isDate: false, color: c.color, background_color: c.background_color, entity: c.entity, col: c }))];
+    const headers = colDefs.map(({ label, isDate, color, background_color, entity, col: _col }, ci) => {
       const active = this._sortCol === ci;
       const cls = [isDate ? null : 'right', active ? 'sort-active' : null].filter(Boolean).join(' ');
       const icon = active ? (this._sortDir === 'asc' ? '▲' : '▼') : '⇅';
@@ -5098,7 +5252,7 @@ ${(() => {
           const cmpRaw = c.cmpLookup.get(this._localDateKey(row.date));
           if (cmpRaw !== null && cmpRaw !== undefined) {
             const cmpVal = cmpRaw * c.factor;
-            const cmpStr = escapeHtml(`${fmtNum(cmpVal, c.decimals, locale)}${c.unit ? '\u202f' + c.unit : ''}`);
+            const cmpStr = escapeHtml(`${fmtNum(cmpVal, c.decimals, nf)}${c.unit ? '\u202f' + c.unit : ''}`);
             const offsetDays = Math.round(this._compareOffset / (24 * 3600000));
             const cmpDate = new Date(row.date.getFullYear(), row.date.getMonth(), row.date.getDate() + offsetDays);
             const cmpTitle = escapeHtml(fmtDate.format(cmpDate));
@@ -7812,7 +7966,8 @@ ${[['hour','≤ 4 h','hour'],['day','≤ 2 d','hour'],['week','≤ 10 d','day'],
         if (field === 'column') v = Number(v);
         if (field === 'value') {
           const trimmed = v.trim();
-          v = /^-?\d+([.,]\d+)?$/.test(trimmed) ? Number(trimmed.replace(',', '.')) : v;
+          const num = parseNumberInput(trimmed, numberFormatOf(this._hass));
+          v = num !== null ? num : v;
         }
         if (field === 'value_src') {
           // Quelle des Vergleichswerts: fester Wert oder Spalte (gleiche/erste Zeile, Σ ↑ ↓ Ø)

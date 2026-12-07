@@ -16,6 +16,7 @@ Custom Lovelace card for Home Assistant that turns long-term statistics into a f
 - Time range by number of days, fixed period, custom start date or synced with the Energy date picker (`collection_key`), including compare mode
 - Adaptive aggregation from hour to year, sorting, sticky header and first column, quick menu, previous/next navigation and zoom-out
 - Vertical or transposed (horizontal) layout, colors per column and a full visual editor
+- Numbers follow the number format of your Home Assistant user profile, including thousands separators (e.g. `10,622.67 kWh` or `10.622,67 kWh`)
 
 ## Installation
 
