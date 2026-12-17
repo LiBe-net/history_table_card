@@ -14,13 +14,13 @@
  *  ENTITIES-MODUS (v1-kompatibel):
  *    entity: sensor.xxx   ODER   entities: [...]
  *
- * @version 1.4
+ * @version 1.5
  * @license MIT
  */
 
 // ─── Konstanten ───────────────────────────────────────────────────────────────
 
-const CARD_VERSION = '1.4';
+const CARD_VERSION = '1.5';
 const CARD_NAME    = 'History Table Card';
 const CARD_TAG     = 'history-table-card';
 
@@ -38,7 +38,7 @@ const VALID_PERIODS    = new Set(['5minute', 'hour', 'day', 'week', 'month', 'ye
 function statOptionsForStateClass(stateClass) {
   const isTotalType = stateClass === 'total_increasing' || stateClass === 'total' || stateClass === 'increasing';
   if (stateClass === 'measurement') {
-    return [['mean', 'stat_mean'], ['max', 'stat_max'], ['min', 'stat_min']];
+    return [['mean', 'stat_mean'], ['max', 'stat_max'], ['min', 'stat_min'], ['state', 'stat_state']];
   }
   if (isTotalType) {
     return [['change', 'stat_change'], ['sum', 'stat_sum'], ['state', 'stat_state']];
@@ -64,7 +64,7 @@ function statModelForStateClasses(stateClasses) {
   }
   const allMeasurement = classes.every(sc => sc === 'measurement');
   if (allMeasurement) {
-    return { opts: [['mean', 'stat_mean'], ['max', 'stat_max'], ['min', 'stat_min']], smart: 'mean' };
+    return { opts: [['mean', 'stat_mean'], ['max', 'stat_max'], ['min', 'stat_min'], ['state', 'stat_state']], smart: 'mean' };
   }
   return {
     opts: [['mean', 'stat_mean'], ['sum', 'stat_sum'], ['max', 'stat_max'], ['min', 'stat_min'], ['state', 'stat_state'], ['change', 'stat_change']],
@@ -811,6 +811,16 @@ const CARD_STYLES = `
   ha-card.no-sticky-first-col .transposed-first { position: static; box-shadow: none; }
   ha-card:not(.transposed).no-sticky-first-col thead th:first-child:not(.cell-bullet) { font-weight: 400; }
   ha-card.transposed.no-sticky-first-col th.transposed-first { font-weight: 400; }
+  /* Ein Wert für den Zeitraum: ohne Datum ist die erste Spalte eine Wertspalte → gleiche Schrift wie die übrigen, kein Trenner */
+  ha-card:not(.transposed).value-first-col thead th:first-child:not(.cell-bullet) {
+    color: var(--ht-first-col-text, var(--ht-header-text, var(--secondary-text-color)));
+    font-weight: 500;
+    border-right: none;
+  }
+  ha-card:not(.transposed).value-first-col tbody td:first-child:not(.cell-bullet) {
+    color: var(--ht-first-col-text, var(--primary-text-color));
+    border-right: none;
+  }
   ha-card.transposed.has-bullet.no-sticky-first-col td.cell-bullet,
   ha-card.transposed.has-bullet.no-sticky-first-col th.cell-bullet { position: static; }
   ha-card.transposed.has-bullet.no-sticky-first-col .transposed-first { left: 0; }
@@ -1557,6 +1567,11 @@ class HistoryTableCard extends HTMLElement {
     this._initialized    = false;
     this._effectivePeriod = null; // durch _fetchStatistics / _getEffectivePeriod gesetzt
     this._transposed      = false;   // Ansicht transponieren: Zeilen = Entities, Spalten = Daten
+    this._scrollLeft      = 0;       // waagrechte Scrollposition der Tabelle, bleibt beim Neuaufbau erhalten
+    this._scrollApplied   = 0;       // zuletzt tatsächlich gesetzter Wert (kleiner, wenn der Inhalt schmaler war)
+    this._scrollPending   = false;
+    this._scrollSeq       = 0;
+    this._scrollLayout    = false;   // _transposed, für das _scrollLeft gilt
     this._transSortRow    = null;    // Sortierzeile (Entity-Index) in transponierter Ansicht
     this._transSortDir    = 'asc';   // 'asc' | 'desc'
     this._stickyHeader    = true;    // runtime toggle: sticky header
@@ -2226,6 +2241,85 @@ class HistoryTableCard extends HTMLElement {
     return [...types];
   }
 
+  /** Messwert-Sensoren, für die eine Spalte oder calc-Variable den Zustand anzeigt (HA speichert für sie nur Mittelwert/Min/Max). */
+  _derivedStateIds() {
+    const defaultType = this._config.stat_type || 'mean';
+    const ids = new Set();
+    if (this._isColumnsMode()) {
+      for (const col of this._config.columns) {
+        if (!col || typeof col !== 'object') continue;
+        if (col.entity && (col.stat_type || defaultType) === 'state') ids.add(col.entity);
+        if (col.vars && typeof col.vars === 'object') {
+          for (const v of Object.values(col.vars)) {
+            if (v && this._calcVarStatType(col, v) === 'state') ids.add(typeof v === 'string' ? v : v.entity);
+          }
+        }
+      }
+    } else {
+      for (const e of this._config.entities || (this._config.entity ? [this._config.entity] : [])) {
+        if (((typeof e === 'object' && e.stat_type) || defaultType) === 'state') ids.add(typeof e === 'string' ? e : e.entity);
+      }
+    }
+    return [...ids].filter(id => String(this._hass?.states?.[id]?.attributes?.state_class || '').startsWith('measurement'));
+  }
+
+  /**
+   * Ergänzt row.state für Messwert-Sensoren: letzter Wert innerhalb der Zeile, also der Mittelwert der letzten Stunde
+   * (Stundenzeilen: der letzten 5 Minuten; Zeiträume über 400 Tage: des letzten Tages). Reicht die Zeile bis jetzt,
+   * gilt der aktuelle Zustand. onlyLast: nur die letzte Zeile zählt (Zeitspanne), daher wird nur deren Bereich geladen.
+   */
+  async _addDerivedStates(result, ids, wsPeriod, start, end, onlyLast) {
+    const ms = v => new Date(v).getTime();
+    const endMs = end.getTime();
+    let from = start.getTime();
+    if (onlyLast) {
+      const lastStarts = ids.map(id => (result[id] || []).at(-1)).filter(Boolean).map(row => ms(row.start));
+      if (!lastStarts.length) return;
+      from = Math.max(from, Math.min(...lastStarts));
+    }
+    const finePeriod = wsPeriod === 'hour' || wsPeriod === '5minute' ? '5minute'
+                     : endMs - from > 400 * 86400000 ? 'day' : 'hour';
+    // Stundenzeilen über mehr als eine Woche: Stundenmittel genügt, statt Tausende 5-Minuten-Werte zu laden
+    const loadFine = finePeriod !== wsPeriod && !(finePeriod === '5minute' && endMs - from > 7 * 86400000);
+    let fine = null;
+    if (loadFine) {
+      try {
+        fine = await this._hass.callWS({
+          type:          'recorder/statistics_during_period',
+          start_time:    new Date(from).toISOString(),
+          end_time:      end.toISOString(),
+          statistic_ids: ids,
+          period:        finePeriod,
+          units:         {},
+          types:         ['mean'],
+        });
+      } catch (err) {
+        console.warn('[HistoryTableCard] Zustand für Messwert-Sensoren konnte nicht geladen werden:', err);
+      }
+    }
+    // 5-Minuten-Werte löscht HA nach einigen Tagen → dann zählt der Mittelwert der Stundenzeile selbst
+    const meanFits = finePeriod === wsPeriod || wsPeriod === 'hour';
+    const now = Date.now();
+    const untilNow = endMs >= now - 300000;
+    for (const id of ids) {
+      const rows = result[id] || [];
+      const vals = ((fine && fine[id]) || []).filter(r => r.mean !== null && r.mean !== undefined);
+      const live = parseFloat(this._hass.states?.[id]?.state);
+      let j = 0;
+      rows.forEach((row, i) => {
+        const rowStart = ms(row.start);
+        const rowEnd   = row.end != null ? ms(row.end) : i + 1 < rows.length ? ms(rows[i + 1].start) : endMs;
+        let value = null;
+        for (; j < vals.length && ms(vals[j].start) < rowEnd; j++) {
+          if (ms(vals[j].start) >= rowStart) value = vals[j].mean;
+        }
+        const current = untilNow && ((now >= rowStart && now < rowEnd) || (onlyLast && i === rows.length - 1));
+        if (current && Number.isFinite(live)) value = live;
+        row.state = value ?? (meanFits ? row.mean ?? null : null);
+      });
+    }
+  }
+
   async _fetchStatistics() {
     if (!this._hass) return;
     const fetchSeq = ++this._fetchSeq;
@@ -2355,6 +2449,8 @@ class HistoryTableCard extends HTMLElement {
     const wsPeriod = period === 'year'     ? 'month'
                    : period === 'timespan' ? this._getTimespanFetchPeriod(start, end)
                    : period;
+    const derivedIds = statTypes.includes('state') ? this._derivedStateIds() : [];
+    const wsTypes    = derivedIds.length && !statTypes.includes('mean') ? [...statTypes, 'mean'] : statTypes;
 
     try {
       const result = await this._hass.callWS({
@@ -2364,9 +2460,13 @@ class HistoryTableCard extends HTMLElement {
         statistic_ids: entityIds,
         period:        wsPeriod,
         units:         {},
-        types:         statTypes,
+        types:         wsTypes,
       });
       if (isStale()) return;
+      if (derivedIds.length) {
+        await this._addDerivedStates(result, derivedIds, wsPeriod, start, end, period === 'timespan');
+        if (isStale()) return;
+      }
 
       this._rawStats = {};
       for (const id of entityIds) {
@@ -2390,9 +2490,13 @@ class HistoryTableCard extends HTMLElement {
             statistic_ids: entityIds,
             period:        wsPeriod,
             units:         {},
-            types:         statTypes,
+            types:         wsTypes,
           });
           if (isStale()) return;
+          if (derivedIds.length) {
+            await this._addDerivedStates(cmpResult, derivedIds, wsPeriod, cmpStart, cmpEnd ?? new Date(), period === 'timespan');
+            if (isStale()) return;
+          }
           this._compareRawStats = {};
           for (const id of entityIds) {
             const rows = cmpResult[id] || [];
@@ -3965,13 +4069,7 @@ class HistoryTableCard extends HTMLElement {
           this._sortCol = idx;
           this._sortDir = 'asc';
         }
-        const scroller = this.shadowRoot.querySelector('.card-content');
-        const scrollLeft = scroller?.scrollLeft ?? 0;
         this._render();
-        if (scrollLeft) requestAnimationFrame(() => {
-          const s = this.shadowRoot.querySelector('.card-content');
-          if (s) s.scrollLeft = scrollLeft;
-        });
       });
     });
     // Sort: click on entity label or header (transposed mode) → sorts date columns
@@ -3985,12 +4083,7 @@ class HistoryTableCard extends HTMLElement {
           this._transSortRow = row;
           this._transSortDir = 'asc';
         }
-        const scrollLeft2 = this.shadowRoot.querySelector('.card-content')?.scrollLeft ?? 0;
         this._render();
-        if (scrollLeft2) requestAnimationFrame(() => {
-          const s = this.shadowRoot.querySelector('.card-content');
-          if (s) s.scrollLeft = scrollLeft2;
-        });
       });
     });
     } // end enable_sort
@@ -4412,6 +4505,7 @@ ${(() => {
       this._transposed && this._showColorBullet ? 'has-bullet' : null,
       !this._stickyHeader   ? 'no-sticky-header'    : null,
       (!this._stickyFirstCol || (!this._transposed && this._effectivePeriod === 'timespan')) ? 'no-sticky-first-col' : null,
+      !this._transposed && this._isColumnsMode() && this._effectivePeriod === 'timespan' ? 'value-first-col' : null,
       !headerHtml           ? 'no-header'           : null,
     ].filter(Boolean).join(' ');
     const headerColor     = this._config.header_color      || '';
@@ -4504,6 +4598,7 @@ ${(() => {
     const _mcw = _mcwBase ? (compareActive ? _mcwBase * 2 : _mcwBase) : null;
     const maxColWidthCss = _mcw ? `td:not(.cell-bullet),th:not(.cell-bullet){max-width:${_mcw}px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}` : '';
     const extraCss = (cellPadding || rowHeight || maxColWidthCss || transposedEdgeCss || normalEdgeCss || tableMarginCss || keyAlignCss || valAlignCss || rightPadCss || bottomCss) ? `<style>${cellPadding}${rowHeight}${maxColWidthCss}${transposedEdgeCss}${normalEdgeCss}${tableMarginCss}${keyAlignCss}${valAlignCss}${rightPadCss}${bottomCss}</style>` : '';
+    this._saveScrollLeft();
     this.shadowRoot.innerHTML = `
       <style>${CARD_STYLES}</style>
       ${customVarsCss}
@@ -4514,6 +4609,38 @@ ${(() => {
         <div class="card-content${scrollClass}${showLoadingOverlay ? ' loading-stale' : ''}"${paddingStyle}>${rowWarnHtml}${bodyHtml}</div>
       </ha-card>`;
     this._attachInteractivity();
+    this._restoreScrollLeft();
+  }
+
+  /**
+   * Merkt sich vor dem Neuaufbau, wie weit die Tabelle nach rechts gescrollt ist.
+   * Wurde seit dem letzten Setzen nicht gescrollt, bleibt der gemerkte Wert stehen – auch wenn zwischendurch
+   * ein schmalerer Inhalt (Lade- oder Fehleranzeige) keine so weite Position zuließ.
+   */
+  _saveScrollLeft() {
+    if (this._scrollLayout !== this._transposed) {
+      // Gedrehte Ansicht hat andere Spalten → wieder links beginnen
+      this._scrollLayout = this._transposed;
+      this._scrollLeft   = 0;
+      return;
+    }
+    if (this._scrollPending) return; // noch nicht wiederhergestellt: aktueller Wert ist nur der des Neuaufbaus
+    const el = this.shadowRoot.querySelector('.card-content');
+    if (el && el.scrollLeft !== this._scrollApplied) this._scrollLeft = el.scrollLeft;
+  }
+
+  /** Stellt die Position wieder her, sobald ha-card seinen Inhalt anzeigt – noch im selben Durchlauf, daher ohne Flackern. */
+  _restoreScrollLeft() {
+    const seq = ++this._scrollSeq;
+    this._scrollPending = true;
+    Promise.resolve(this.shadowRoot.querySelector('ha-card')?.updateComplete).then(() => {
+      if (seq !== this._scrollSeq) return; // inzwischen neu aufgebaut
+      this._scrollPending = false;
+      const el = this.shadowRoot.querySelector('.card-content');
+      if (!el) return;
+      if (el.scrollLeft !== this._scrollLeft) el.scrollLeft = this._scrollLeft;
+      this._scrollApplied = el.scrollLeft;
+    });
   }
 
   /**
