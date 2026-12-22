@@ -429,9 +429,10 @@ const CARD_STYLES = `
     position: fixed;     /* fixed: immune to overflow clipping in any ancestor */
     z-index: 5;       /* always above sticky headers and wrapper cards */
     flex-direction: column;
+    box-sizing: border-box;
     min-width: 120px;
-    line-height:30px;
-    font-size: var(--ha-font-size-m);
+    padding: 8px 0;
+    font-size: var(--ha-font-size-m, 14px);
     background: var(--ha-card-background, var(--card-background-color, white));
     border-radius: 5px;
     border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
@@ -439,10 +440,37 @@ const CARD_STYLES = `
   }
 
   #period-menu hr {
+    flex-shrink: 0;
+    width: 100%;
+    box-sizing: border-box;
+    margin: 8px 0;
     opacity:0.3
   }
 
-  #period-menu button {line-height:30px;}
+  /* own elements: ha-list/ha-list-item no longer exist since HA 2026.12 */
+  .menu-item {
+    flex-shrink: 0;
+    box-sizing: border-box;
+    height: 48px;
+    line-height: 48px;
+    padding: 0 20px;
+    white-space: nowrap;
+    color: var(--primary-text-color);
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .menu-item.current { cursor: default; }
+  .menu-item[disabled] {
+    pointer-events: none;
+    color: var(--disabled-text-color, var(--secondary-text-color));
+  }
+  @media (hover: hover) {
+    .menu-item:not(.current):hover {
+      background: color-mix(in srgb, currentColor 8%, transparent);
+    }
+  }
 
   .card-header .title {
     color: var(--ha-card-header-color, var(--primary-text-color));
@@ -891,7 +919,7 @@ const CARD_STYLES = `
     background: rgba(var(--rgb-primary-color, 3,169,244), 0.1);
     color: var(--primary-color, #03a9f4);
   }
-  ha-list-item .muted {
+  .menu-item .muted {
     opacity: 0.5;
   }
   
@@ -4324,7 +4352,7 @@ class HistoryTableCard extends HTMLElement {
             const goesDown  = menuH <= spaceBelow || (menuH > spaceAbove && spaceBelow >= spaceAbove);
             const targetTop  = goesDown
               ? r.bottom + 2
-              : r.top - menuH - 2;
+              : r.top - Math.min(menuH, spaceAbove) - 2;
             const availSpace = goesDown ? spaceBelow : spaceAbove;
             menu.style.maxHeight = availSpace + 'px';
             // Right-align menu with button, clamped so it never exits the viewport
@@ -4426,17 +4454,17 @@ ${(() => {
           return `
           <div class="dropdown-container" style="position: relative; display: inline-block;">
             <ha-icon icon="mdi:dots-vertical" class="header-toolbar-btn menu" id="dropdown-trigger" title="Zeitraum wählen"></ha-icon>
-            <ha-list id="period-menu">
+            <div id="period-menu" role="menu">
               ${['hour','day','month','year'].map(p => {
                 const lbl = (this._tr('stat_period_labels') || {})[p] || p.toUpperCase();
                 return this._periodOverride !== p
-                  ? `<ha-list-item mwc-list-item tabindex="-1" aria-disabled="false" id="btn-${p}period"${dis}><span class="muted">${this._tr('menu_period')}: </span>${escapeHtml(lbl)}</ha-list-item>`
-                  : `<ha-list-item mwc-list-item tabindex="-1"><span class="muted">${this._tr('menu_period')}: ${escapeHtml(lbl)}</span></ha-list-item>`;
+                  ? `<div class="menu-item" role="menuitem" tabindex="-1" id="btn-${p}period"${dis}><span class="muted">${this._tr('menu_period')}: </span>${escapeHtml(lbl)}</div>`
+                  : `<div class="menu-item current" role="menuitem" tabindex="-1"><span class="muted">${this._tr('menu_period')}: ${escapeHtml(lbl)}</span></div>`;
               }).join('')}
               ${this._periodOverride !== 'timespan'
-                ? `<ha-list-item mwc-list-item tabindex="-1" aria-disabled="false" id="btn-timespanperiod"${dis}><span class="muted">${this._tr('menu_period')}: </span>${escapeHtml(this._tr('menu_timespan'))}</ha-list-item>`
-                : `<ha-list-item mwc-list-item tabindex="-1"><span class="muted">${this._tr('menu_period')}: ${escapeHtml(this._tr('menu_timespan'))}</span></ha-list-item>`}
-              ${this._periodOverride ? `<ha-list-item mwc-list-item tabindex="-1" aria-disabled="false" id="btn-clearperiod"${dis}><span class="muted">${this._tr('menu_period')}: </span>${escapeHtml(this._tr('menu_revert_auto'))}</ha-list-item>` : ''}
+                ? `<div class="menu-item" role="menuitem" tabindex="-1" id="btn-timespanperiod"${dis}><span class="muted">${this._tr('menu_period')}: </span>${escapeHtml(this._tr('menu_timespan'))}</div>`
+                : `<div class="menu-item current" role="menuitem" tabindex="-1"><span class="muted">${this._tr('menu_period')}: ${escapeHtml(this._tr('menu_timespan'))}</span></div>`}
+              ${this._periodOverride ? `<div class="menu-item" role="menuitem" tabindex="-1" id="btn-clearperiod"${dis}><span class="muted">${this._tr('menu_period')}: </span>${escapeHtml(this._tr('menu_revert_auto'))}</div>` : ''}
               ${(() => {
                 if (!showQuickMenu || !qmis.length) return '';
                 const eL = this._tr('qmi_energy_labels') || {};
@@ -4449,11 +4477,11 @@ ${(() => {
                   const _rt = item.range_type || (item.energy_period ? 'energy' : item.days_to_show != null ? 'days' : item.custom_start ? 'custom_start' : '');
                   const rangeLabel = _rt === 'energy' ? (eL[item.energy_period] || item.energy_period || '') : _rt === 'days' ? (item.days_to_show != null ? item.days_to_show + 'd' : '') : _rt === 'custom_start' ? (item.custom_start || '') : '';
                   const lbl = item.title || [rangeLabel, periodLabel, item.sort_col != null ? 'Sort #' + item.sort_col : '', layoutLabel].filter(Boolean).join(' · ') || '?';
-                  return '<ha-list-item mwc-list-item tabindex="-1" aria-disabled="false" data-qmi-idx="' + qi + '"' + dis + '>' + escapeHtml(lbl) + '</ha-list-item>';
+                  return '<div class="menu-item" role="menuitem" tabindex="-1" data-qmi-idx="' + qi + '"' + dis + '>' + escapeHtml(lbl) + '</div>';
                 }).join('');
               })()}
 
-            </ha-list>
+            </div>
           </div>`;
         })()}
       </span>
